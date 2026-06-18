@@ -39,7 +39,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # ---------------------------------------------------------------------------
 # CONSTANTS
@@ -63,6 +63,11 @@ DISK_THRESHOLD_CRITICAL = 90
 
 MEMORY_THRESHOLD_WARNING = 80
 MEMORY_THRESHOLD_CRITICAL = 90
+
+DEFAULT_RETRY_COUNT = 0
+DEFAULT_RETRY_BACKOFF_SECONDS = 0.5
+
+CheckResult = Tuple[str, str, Any]
 
 # ---------------------------------------------------------------------------
 # CHECK FUNCTIONS
@@ -106,6 +111,42 @@ def check_tcp_port(host: str, port: int, timeout: int) -> Tuple[str, str, float]
         return "CRITICAL", "Connection refused", 0
     except Exception as e:
         return "CRITICAL", str(e), 0
+
+
+def is_transient_failure(status: str, detail: str) -> bool:
+    if status != "CRITICAL":
+        return False
+    normalized = detail.lower()
+    transient_markers = (
+        "connection refused",
+        "connection reset",
+        "connection aborted",
+        "temporarily unavailable",
+        "timed out",
+        "timeout",
+    )
+    return any(marker in normalized for marker in transient_markers)
+
+
+def run_with_retries(
+    check: Callable[[], CheckResult],
+    retries: int = DEFAULT_RETRY_COUNT,
+    backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
+) -> Tuple[str, str, Any, int, float]:
+    max_retries = max(0, retries)
+    wait_seconds = max(0.0, backoff_seconds)
+    attempts = 0
+    final_latency_ms = 0.0
+
+    while True:
+        attempts += 1
+        start = time.time()
+        status, detail, value = check()
+        final_latency_ms = (time.time() - start) * 1000
+        if attempts > max_retries or not is_transient_failure(status, detail):
+            return status, detail, value, attempts, final_latency_ms
+        if wait_seconds:
+            time.sleep(wait_seconds)
 
 
 def check_certificate_expiry(host: str, port: int = 443) -> Tuple[str, str, int]:
@@ -200,7 +241,12 @@ def check_load_average() -> Tuple[str, str, float]:
 # HEALTH CHECK RUNNER
 # ---------------------------------------------------------------------------
 
-def run_health_checks(service: Optional[str] = None, json_output: bool = False) -> Dict[str, Any]:
+def run_health_checks(
+    service: Optional[str] = None,
+    json_output: bool = False,
+    retries: int = DEFAULT_RETRY_COUNT,
+    retry_backoff: float = DEFAULT_RETRY_BACKOFF_SECONDS,
+) -> Dict[str, Any]:
     results: Dict[str, Any] = {
         "timestamp": datetime.now().isoformat(),
         "hostname": socket.gethostname(),
@@ -216,14 +262,20 @@ def run_health_checks(service: Optional[str] = None, json_output: bool = False) 
     for name, config in SERVICES.items():
         if service and name != service:
             continue
-        status, detail, code = check_http_service(
-            config["host"], config["port"], config["path"], config["timeout"]
+        status, detail, code, attempts, latency_ms = run_with_retries(
+            lambda config=config: check_http_service(
+                config["host"], config["port"], config["path"], config["timeout"]
+            ),
+            retries,
+            retry_backoff,
         )
         results["services"][name] = {
             "status": status,
             "detail": detail,
             "code": code,
             "endpoint": f"http://{config['host']}:{config['port']}{config['path']}",
+            "attempts": attempts,
+            "latency_ms": round(latency_ms, 2),
         }
         if status == "CRITICAL":
             all_ok = False
@@ -232,11 +284,19 @@ def run_health_checks(service: Optional[str] = None, json_output: bool = False) 
     for name, config in INFRASTRUCTURE.items():
         if service and name != service:
             continue
-        status, detail, latency = check_tcp_port(config["host"], config["port"], config["timeout"])
+        status, detail, latency, attempts, latency_ms = run_with_retries(
+            lambda config=config: check_tcp_port(
+                config["host"], config["port"], config["timeout"]
+            ),
+            retries,
+            retry_backoff,
+        )
         results["infrastructure"][name] = {
             "status": status,
             "detail": detail,
             "endpoint": f"{config['host']}:{config['port']}",
+            "attempts": attempts,
+            "latency_ms": round(latency_ms, 2),
         }
         if status == "CRITICAL":
             all_ok = False
@@ -306,6 +366,18 @@ def parse_args():
     parser.add_argument("--json", "-j", action="store_true", help="JSON output")
     parser.add_argument("--watch", "-w", action="store_true", help="Continuous monitoring")
     parser.add_argument("--interval", "-i", type=int, default=30, help="Check interval in seconds")
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=DEFAULT_RETRY_COUNT,
+        help="Retry count for transient HTTP/TCP connection failures (default: 0)",
+    )
+    parser.add_argument(
+        "--retry-backoff",
+        type=float,
+        default=DEFAULT_RETRY_BACKOFF_SECONDS,
+        help="Seconds to wait between retry attempts for transient failures (default: 0.5)",
+    )
     parser.add_argument("--output", "-o", help="Output file path")
     return parser.parse_args()
 
@@ -317,7 +389,12 @@ def main():
         print(f"Continuous monitoring (interval: {args.interval}s). Press Ctrl+C to stop.")
         try:
             while True:
-                results = run_health_checks(args.service, args.json)
+                results = run_health_checks(
+                    args.service,
+                    args.json,
+                    args.retries,
+                    args.retry_backoff,
+                )
                 if args.json:
                     print(json.dumps(results, indent=2))
                 else:
@@ -326,7 +403,12 @@ def main():
         except KeyboardInterrupt:
             print("\nMonitoring stopped")
     else:
-        results = run_health_checks(args.service, args.json)
+        results = run_health_checks(
+            args.service,
+            args.json,
+            args.retries,
+            args.retry_backoff,
+        )
         if args.json:
             output = json.dumps(results, indent=2)
             print(output)
