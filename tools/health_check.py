@@ -106,6 +106,10 @@ def check_http_service(
             else:
                 result = "CRITICAL"
                 detail = f"HTTP {status}: {body[:100]}"
+                if attempt < max_attempts:
+                    last_detail = detail
+                    sleep_func(backoff_seconds * attempt)
+                    continue
 
             return result, detail, status, attempt, latency
         except Exception as e:
